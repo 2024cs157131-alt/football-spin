@@ -60,7 +60,8 @@ async function init() {
          ('excise_rate','15'),('betting_tax_rate','15'),('corp_tax_rate','30'),
          ('target_rtp','32'),('target_net','30'),
          ('min_deposit','20'),('max_deposit','100000'),
-         ('demo_rtp','150'),('kyc_review_limit','20000')
+         ('demo_rtp','150'),('kyc_review_limit','20000'),
+         ('signup_bonus','100'),('signup_bonus_min','100'),('signup_bonus_wager','1')
         ON CONFLICT DO NOTHING`,
       `CREATE TABLE IF NOT EXISTS expenses(
         id SERIAL PRIMARY KEY, category TEXT, amount BIGINT, note TEXT, created BIGINT)`,
@@ -93,6 +94,13 @@ async function init() {
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS mpesa_name TEXT`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS name_verified BOOLEAN DEFAULT false`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS name_mismatch BOOLEAN DEFAULT false`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS mpesa_phone TEXT`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS mpesa_locked BOOLEAN DEFAULT false`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_given BOOLEAN DEFAULT false`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_wager_left BIGINT DEFAULT 0`,
+      /* existing accounts: their login number is also their M-Pesa number
+         wherever that number is on Safaricom */
+      `UPDATE users SET mpesa_phone=phone WHERE mpesa_phone IS NULL AND phone IS NOT NULL`,
     ];
     for (const sql of statements) await pool.query(sql);
   })().catch((e) => { ready = null; throw e; });
@@ -189,6 +197,25 @@ function nameMatches(registered, mpesa) {
   }
   const need = Math.min(2, Math.min(A.length, B.length));
   return { ok: matched >= need, matched, of: Math.min(A.length, B.length) };
+}
+
+/* Which network a Kenyan number sits on. M-Pesa only exists on Safaricom, so
+ * an Airtel or Telkom subscriber cannot receive an STK prompt on their own
+ * line however valid the number is. Blocks get reallocated, so this is used
+ * to explain and to suggest, never to refuse a number: the real proof that a
+ * number works is a payment actually arriving from it. */
+const SAFARICOM_PREFIXES = [
+  "110","111","112","113","114","115",
+  "700","701","702","703","704","705","706","707","708","709",
+  "710","711","712","713","714","715","716","717","718","719",
+  "720","721","722","723","724","725","726","727","728","729",
+  "740","741","742","743","745","746","748",
+  "757","758","759","768","769",
+  "790","791","792","793","794","795","796","797","798","799",
+];
+function looksSafaricom(p) {
+  if (!p || p.length !== 12) return false;
+  return SAFARICOM_PREFIXES.includes(p.slice(3, 6));
 }
 
 const msisdn = raw => {
@@ -421,10 +448,94 @@ app.get("/api/me", auth, async (req, res) => {
     wht: st.wht_enabled ? st.wht_rate : 0,
     wd_max: WD_MAX_MPESA, wd_daily: WD_DAILY_LIMIT,
     min_deposit: Number(st.min_deposit) || 20,
-    max_deposit: Number(st.max_deposit) || 100000 });
+    max_deposit: Number(st.max_deposit) || 100000,
+    full_name: req.user.full_name,
+    mpesa_phone: req.user.mpesa_phone || null,
+    mpesa_locked: !!req.user.mpesa_locked,
+    /* so the app can show the offer, and then the progress toward unlocking it */
+    bonus: Math.round((Number(st.signup_bonus) || 0) * 100),
+    bonus_min: Math.round((Number(st.signup_bonus_min) || 0) * 100),
+    bonus_given: !!req.user.bonus_given,
+    bonus_wager_left: Number(req.user.bonus_wager_left || 0) });
 });
 
 /* ---------- deposit: STK push to your paybill ---------- */
+/* Everything that must happen the first time real money arrives, shared by
+ * the STK callback and the paybill confirmation so the two cannot drift.
+ * Runs inside the caller's transaction.
+ *
+ * The welcome bonus carries a wagering requirement. Without one it is simply
+ * cash: deposit KSh 100, take KSh 200 straight back out, and every shilling
+ * is a direct loss. With a 1x requirement the bonus has to be staked once,
+ * and at a 32% payout rate roughly two thirds of it comes back to the house,
+ * so the real cost per player is around a third of the headline figure.
+ */
+async function onDepositCredited(client, user, cents, payerPhone, st) {
+  // lock the M-Pesa number to this account the first time it actually pays
+  if (payerPhone && !user.mpesa_locked) {
+    const taken = await client.query(
+      "SELECT 1 FROM users WHERE mpesa_phone=$1 AND mpesa_locked=true AND id<>$2 LIMIT 1",
+      [payerPhone, user.id]);
+    if (!taken.rowCount)
+      await client.query(
+        "UPDATE users SET mpesa_phone=$2, mpesa_locked=true WHERE id=$1", [user.id, payerPhone]);
+  }
+
+  const bonus = Math.round((Number(st.signup_bonus) || 0) * 100);
+  const minDep = Math.round((Number(st.signup_bonus_min) || 0) * 100);
+  if (!bonus || cents < minDep) return 0;
+
+  /* One bonus per person, not per account. The national ID and the M-Pesa
+     number are the two things a second account cannot easily fake. */
+  const dupe = await client.query(
+    `SELECT 1 FROM users u
+      WHERE u.bonus_given=true AND u.id<>$1
+        AND ( (u.id_number IS NOT NULL AND u.id_number = (SELECT id_number FROM users WHERE id=$1))
+           OR (u.mpesa_phone IS NOT NULL AND u.mpesa_phone = $2) )
+      LIMIT 1`, [user.id, payerPhone || null]);
+  if (dupe.rowCount) return 0;
+
+  const wager = Math.max(0, Number(st.signup_bonus_wager) || 0);
+  const claimed = await client.query(
+    `UPDATE users SET balance=balance+$2, bonus_given=true, bonus_wager_left=$3
+      WHERE id=$1 AND bonus_given=false`,
+    [user.id, bonus, Math.round(bonus * wager)]);
+  if (!claimed.rowCount) return 0;          // already had it; nothing added
+
+  await client.query(
+    `INSERT INTO tx(user_id,kind,amount,ref,status,phone,note,created)
+     VALUES($1,'bonus',$2,$3,'success',$4,$5,$6)`,
+    [user.id, bonus, "bn_" + user.id + "_" + Date.now(), payerPhone || null,
+     "Welcome bonus on first deposit", Date.now()]);
+  return bonus;
+}
+
+/* Nominating the M-Pesa number to pay from and be paid to. It can be changed
+ * freely until money actually arrives from it; after that it is locked and
+ * only the operator can move it, so a stolen session cannot redirect someone
+ * else's winnings. */
+app.post("/api/mpesa-number", auth, async (req, res) => {
+  if (req.user.mpesa_locked)
+    return res.status(403).json({
+      error: "This number is locked to your account. Contact support to change it." });
+  const p = msisdn(req.body.phone);
+  if (!p) return res.status(400).json({ error: "Enter a valid number, e.g. 07XX XXX XXX." });
+  if (!looksSafaricom(p))
+    return res.status(400).json({
+      error: "M-Pesa only works on Safaricom lines, and 0" + p.slice(3) + " is not one. "
+           + "Enter the Safaricom number you will pay from \u2014 it does not have to be the "
+           + "number you log in with." });
+  /* One M-Pesa number, one account. Otherwise a single line funds many
+     accounts and the welcome bonus is farmed. */
+  const taken = await pool.query(
+    "SELECT 1 FROM users WHERE mpesa_phone=$1 AND mpesa_locked=true AND id<>$2 LIMIT 1",
+    [p, req.user.id]);
+  if (taken.rowCount)
+    return res.status(409).json({ error: "That M-Pesa number is already in use on another account." });
+  await pool.query("UPDATE users SET mpesa_phone=$2 WHERE id=$1", [req.user.id, p]);
+  res.json({ ok: true, mpesa_phone: p });
+});
+
 app.post("/api/deposit/init", auth, async (req, res) => {
   const st = await getSettings();
   if (!st.live_mode) return res.status(403).json({ error: "Demo mode is on — deposits are paused." });
@@ -434,19 +545,29 @@ app.post("/api/deposit/init", auth, async (req, res) => {
      a number from the request let one person fund another person's wallet,
      which is the standard route for laundering a stolen M-Pesa PIN and also
      breaks the "withdraw only to your own number" guarantee. */
-  const phone = req.user.phone;
+  /* An Airtel or Telkom line has no M-Pesa, so the prompt cannot go to the
+     login number for everyone. Each account nominates one M-Pesa number; it
+     is locked to the account the first time money actually arrives from it,
+     and deposits and withdrawals both use it from then on. */
+  const phone = req.user.mpesa_phone || req.user.phone;
   const asked = req.body.phone ? msisdn(req.body.phone) : null;
   if (asked && asked !== phone)
     return res.status(400).json({
-      error: "Deposits must come from the M-Pesa number registered on this account ("
-             + (phone ? "0" + phone.slice(3) : "none on file")
-             + "). Contact support to change it." });
+      error: "Deposits must come from the M-Pesa number on this account ("
+             + (phone ? "0" + phone.slice(3) : "none set yet")
+             + "). Change it in the deposit screen if it is not locked yet." });
+  if (phone && !looksSafaricom(phone))
+    return res.status(400).json({
+      code: "not_safaricom",
+      error: "0" + phone.slice(3) + " is not a Safaricom number, so M-Pesa cannot send it a "
+           + "prompt. Enter the Safaricom number you will pay from." });
   const minDep = Number(st.min_deposit) || 20, maxDep = Number(st.max_deposit) || 100000;
   if (!amountKes || amountKes < minDep)
     return res.status(400).json({ error: `Minimum deposit is KSh ${minDep.toLocaleString()}.` });
   if (amountKes > maxDep)
     return res.status(400).json({ error: `Maximum deposit is KSh ${maxDep.toLocaleString()}.` });
-  if (!phone) return res.status(400).json({ error: "Enter a valid Safaricom number, e.g. 07XX XXX XXX." });
+  if (!phone) return res.status(400).json({
+    code: "no_mpesa", error: "Add the Safaricom number you will pay from." });
 
   const ts = new Date().toISOString().replace(/[-:TZ.]/g, "").slice(0, 14);
   const password = Buffer.from(MPESA_SHORTCODE + MPESA_PASSKEY + ts).toString("base64");
@@ -496,6 +617,9 @@ app.post("/api/mpesa/stk/:token", async (req, res) => {
         await client.query(
           "UPDATE users SET phone_verified=true WHERE id=$1 AND phone=$2 AND phone_verified=false",
           [t.user_id, t.phone]);
+        const u = (await client.query(
+          "SELECT id, id_number, mpesa_locked, bonus_given FROM users WHERE id=$1", [t.user_id])).rows[0];
+        await onDepositCredited(client, u, cents, msisdn(t.phone), await getSettings());
         await client.query("COMMIT");
       } catch (e) { await client.query("ROLLBACK"); } finally { client.release(); }
     } else {
@@ -530,7 +654,8 @@ app.post("/api/mpesa/c2b/validate/:token", async (req, res) => {
   const cst = await getSettings();
   const cMin = Number(cst.min_deposit) || 20, cMax = Number(cst.max_deposit) || 100000;
   const u = userId
-    ? (await pool.query("SELECT id, phone FROM users WHERE id=$1", [userId])).rows[0]
+    ? (await pool.query(
+        "SELECT id, COALESCE(mpesa_phone, phone) AS phone FROM users WHERE id=$1", [userId])).rows[0]
     : null;
   if (!u) return res.json({ ResultCode: "C2B00012", ResultDesc: "Rejected" });
   if (amt < cMin || amt > cMax) return res.json({ ResultCode: "C2B00013", ResultDesc: "Rejected" });
@@ -545,11 +670,14 @@ app.post("/api/mpesa/c2b/validate/:token", async (req, res) => {
 app.post("/api/mpesa/c2b/confirm/:token", async (req, res) => {
   if (req.params.token !== CALLBACK_TOKEN) return res.sendStatus(403);
   const b = req.body || {};
+  const st = await getSettings();
   const userId = parseInt(String(b.BillRefNumber || "").replace(/\D/g, ""), 10);
   const cents = Math.round(Number(b.TransAmount) * 100);
   if (userId && cents > 0 && b.TransID) {
     const u = (await pool.query(
-      "SELECT id, phone, full_name, name_verified FROM users WHERE id=$1", [userId])).rows[0];
+      `SELECT id, COALESCE(mpesa_phone, phone) AS phone, full_name, name_verified,
+              mpesa_locked, bonus_given
+       FROM users WHERE id=$1`, [userId])).rows[0];
     if (u) {
       /* External validation has to be switched on by Safaricom and is not
          always live, so the same checks are repeated here, where the money has
@@ -584,6 +712,9 @@ app.post("/api/mpesa/c2b/confirm/:token", async (req, res) => {
           if (payerName && nm.ok) await client.query(
             "UPDATE users SET mpesa_name=$2, name_verified=true, name_mismatch=false WHERE id=$1",
             [userId, payerName]);
+          const full = (await client.query(
+            "SELECT id, id_number, mpesa_locked, bonus_given FROM users WHERE id=$1", [userId])).rows[0];
+          await onDepositCredited(client, full, cents, payer, st);
         } else if (ins.rowCount && payerName) {
           await client.query(
             "UPDATE users SET mpesa_name=COALESCE(mpesa_name,$2), name_mismatch=true WHERE id=$1",
@@ -759,8 +890,25 @@ app.post("/api/withdraw", auth, async (req, res) => {
   // Winnings always go to the M-Pesa number on the account. Locking the
   // destination removes the main account-takeover cashout route and means no
   // manual approval is needed for ordinary withdrawals.
-  const phone = req.user.phone;
+  const phone = req.user.mpesa_phone || req.user.phone;
   if (!phone) return res.status(400).json({ error: "No M-Pesa number on your account. Contact support." });
+  if (!req.user.mpesa_locked)
+    return res.status(400).json({
+      error: "Make one deposit first. That confirms the M-Pesa number winnings are sent to." });
+
+  /* While a welcome bonus is still to be played through, the bonus itself is
+     not withdrawable - only the player's own money and anything they have won
+     with it. Otherwise the bonus is just cash handed out at the door. */
+  const owed = Number(req.user.bonus_wager_left || 0);
+  if (owed > 0) {
+    const pot = Number(req.user.balance) + Number(req.user.winnings);
+    const free = Math.max(0, pot - owed);
+    if (cents > free)
+      return res.status(400).json({
+        error: "Your welcome bonus needs KSh " + (owed / 100).toLocaleString()
+             + " more in stakes before it can be withdrawn. You can take out KSh "
+             + (free / 100).toLocaleString() + " now." });
+  }
 
   if (!amountKes || amountKes < WD_MIN) return res.status(400).json({ error: `Minimum withdrawal is KSh ${WD_MIN}.` });
   if (amountKes > WD_MAX_MPESA)
@@ -963,6 +1111,12 @@ async function settle(user, bets, stake, live, st, freeSpin) {
        WHERE id=$1 AND ${balCol}>=$2`,
       [user.id, chargeStake, netPayout]);
     if (!d.rowCount) throw new Error("balance");
+    /* A live stake works off any outstanding welcome-bonus wagering. GREATEST
+       keeps it at zero rather than going negative. */
+    if (live && chargeStake > 0)
+      await client.query(
+        "UPDATE users SET bonus_wager_left=GREATEST(0, bonus_wager_left-$2) WHERE id=$1",
+        [user.id, chargeStake]);
     await client.query(
       `INSERT INTO spins(user_id,bets,slot,stake,payout,demo,jackpot,tax,kind,created)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,

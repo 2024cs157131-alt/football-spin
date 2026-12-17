@@ -217,7 +217,7 @@ module.exports = function mountAdmin(app, pool, sign, verify, payouts) {
 
   /* ----- dashboard stats ----- */
   app.get(`${P}/stats`, adminAuth, async (_req, res) => {
-    const [users, dep, wd, daily, jack, st, pend, heldWd, heldDep, taxq, plq, expDaily, expAll] = await Promise.all([
+    const [users, dep, wd, daily, jack, st, pend, heldWd, heldDep, taxq, plq, expDaily, expAll, bonusq] = await Promise.all([
       pool.query(`SELECT COUNT(*) c, COALESCE(SUM(balance),0)+COALESCE(SUM(winnings),0) bal,
                          COALESCE(SUM(balance),0) credit, COALESCE(SUM(winnings),0) winnings FROM users`),
       pool.query("SELECT COALESCE(SUM(amount),0) s, COUNT(*) c FROM tx WHERE kind='deposit' AND status='success'"),
@@ -235,6 +235,7 @@ module.exports = function mountAdmin(app, pool, sign, verify, payouts) {
       pool.query(`SELECT to_char(to_timestamp(created/1000),'YYYY-MM-DD') d, COALESCE(SUM(amount),0) s
                   FROM expenses GROUP BY d ORDER BY d DESC LIMIT 30`),
       pool.query("SELECT COALESCE(SUM(amount),0) s FROM expenses"),
+      pool.query("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM tx WHERE kind='bonus' AND status='success'"),
     ]);
     const BK = ["live_mode","withdrawals_enabled","wht_enabled"];
     const settings = {}; st.rows.forEach(x => settings[x.key] = BK.includes(x.key) ? x.value === "true" : Number(x.value));
@@ -249,6 +250,7 @@ module.exports = function mountAdmin(app, pool, sign, verify, payouts) {
       /* waiting on a person, as opposed to waiting on Safaricom */
       held_withdrawals: { count: Number(heldWd.rows[0].c), total: Number(heldWd.rows[0].s) },
       held_deposits: { count: Number(heldDep.rows[0].c), total: Number(heldDep.rows[0].s) },
+      bonuses: { count: Number(bonusq.rows[0].c), total: Number(bonusq.rows[0].s) },
       daily: (function () {
         const spend = {}; expDaily.rows.forEach(r => spend[r.d] = Number(r.s));
         return daily.rows.map(r => {
@@ -272,6 +274,7 @@ module.exports = function mountAdmin(app, pool, sign, verify, payouts) {
     const r = await pool.query(`
       SELECT u.id, u.email, u.full_name, u.id_number, u.id_verified, u.phone, u.phone_verified,
         u.balance, u.winnings, u.suspended, u.created,
+        u.mpesa_phone, u.mpesa_locked, u.bonus_given, u.bonus_wager_left,
         COALESCE((SELECT SUM(amount) FROM tx WHERE user_id=u.id AND kind='deposit' AND status='success'),0) deposited,
         COALESCE((SELECT SUM(amount) FROM tx WHERE user_id=u.id AND kind='withdraw' AND status='success'),0) withdrawn,
         COALESCE((SELECT SUM(stake)-SUM(payout) FROM spins WHERE user_id=u.id AND demo=false),0) net_lost
@@ -295,7 +298,7 @@ module.exports = function mountAdmin(app, pool, sign, verify, payouts) {
 
   /* ----- switches ----- */
   const BOOL_KEYS = ["live_mode", "withdrawals_enabled", "wht_enabled"];
-  const NUM_KEYS = ["wht_rate", "wht_threshold", "excise_rate", "betting_tax_rate", "corp_tax_rate", "target_rtp", "target_net", "min_deposit", "max_deposit", "demo_rtp", "kyc_review_limit"];
+  const NUM_KEYS = ["wht_rate", "wht_threshold", "excise_rate", "betting_tax_rate", "corp_tax_rate", "target_rtp", "target_net", "min_deposit", "max_deposit", "demo_rtp", "kyc_review_limit", "signup_bonus", "signup_bonus_min", "signup_bonus_wager"];
 
   app.post(`${P}/settings`, adminAuth, async (req, res) => {
     for (const k of BOOL_KEYS) {
@@ -306,6 +309,12 @@ module.exports = function mountAdmin(app, pool, sign, verify, payouts) {
       if (k in (req.body || {})) {
         const v = Number(req.body[k]);
         if (!(v >= 0)) return res.status(400).json({ error: "Rates must be zero or higher." });
+        if (k === "signup_bonus" && (v < 0 || v > 10000))
+          return res.status(400).json({ error: "Welcome bonus must be between 0 and 10,000." });
+        if (k === "signup_bonus_min" && (v < 0 || v > 100000))
+          return res.status(400).json({ error: "Qualifying deposit must be between 0 and 100,000." });
+        if (k === "signup_bonus_wager" && (v < 0 || v > 20))
+          return res.status(400).json({ error: "Wagering multiple must be between 0 and 20." });
         if (k === "demo_rtp" && (v < 8 || v > 160))
           return res.status(400).json({ error: "Demo payout rate must be between 8 and 160%." });
         if (k === "kyc_review_limit" && (v < 0 || v > 1000000))
@@ -1067,6 +1076,28 @@ pre#diagOut{display:none;white-space:pre-wrap;word-break:break-word;font-size:11
     </section>
 
     <section class="blk">
+      <header><h2>Welcome bonus</h2><span class="sp"></span>
+        <span class="out" id="bonusSpend"></span></header>
+      <div class="body">
+        <div class="row">
+          <label class="f" style="max-width:150px">Bonus KSh
+            <input id="sbAmt" type="number" min="0" step="10"></label>
+          <label class="f" style="max-width:190px">On a deposit of at least KSh
+            <input id="sbMin" type="number" min="0" step="10"></label>
+          <label class="f" style="max-width:170px">Must be staked
+            <input id="sbWager" type="number" min="0" max="20" step="0.5"></label>
+          <button id="sbSave" class="on">Save bonus</button>
+          <span id="sbOut" class="out"></span>
+        </div>
+        <p class="note" id="sbExplain"></p>
+        <p class="note">Set the bonus to 0 to switch it off. One bonus per person: a second
+        account with the same national ID or the same M-Pesa number gets nothing. The staking
+        requirement is what stops a player depositing KSh 100, withdrawing KSh 200 and leaving
+        &mdash; with it, most of the bonus comes back to you through normal play.</p>
+      </div>
+    </section>
+
+    <section class="blk">
       <header><h2>Marketing &amp; expenses</h2></header>
       <div class="body">
         <div class="row">
@@ -1331,6 +1362,24 @@ async function refresh(){
   if(document.activeElement!==dEl) dEl.value=S.demo_rtp==null?150:S.demo_rtp;
   var kEl=document.getElementById("kycLimit");
   if(document.activeElement!==kEl) kEl.value=S.kyc_review_limit==null?20000:S.kyc_review_limit;
+  [["sbAmt","signup_bonus",100],["sbMin","signup_bonus_min",100],
+   ["sbWager","signup_bonus_wager",1]].forEach(function(r){
+    var e=document.getElementById(r[0]);
+    if(document.activeElement!==e) e.value=S[r[1]]==null?r[2]:S[r[1]];
+  });
+  var b=s.bonuses||{count:0,total:0};
+  document.getElementById("bonusSpend").textContent =
+    b.count+" paid \u00b7 "+K(b.total)+" given away";
+  /* what the bonus really costs once the staking requirement is played out */
+  var amt=Number(S.signup_bonus)||0, wag=Number(S.signup_bonus_wager)||0;
+  var keep=(100-Number(S.target_rtp))/100;
+  var cost=amt-Math.min(amt*wag, amt)*keep;
+  document.getElementById("sbExplain").innerHTML = amt
+    ? "At your "+S.target_rtp+"% payout rate, a KSh "+amt+" bonus staked "+wag+
+      "\u00d7 costs you about <b>KSh "+cost.toFixed(0)+"</b> per player once it is played out"+
+      (wag>0?"":" \u2014 the full amount, because none of it has to be staked")+
+      ". For 1,000 players that is about KSh "+(cost*1000).toLocaleString()+"."
+    : "The welcome bonus is off.";
   var netEl=document.getElementById("netTarget");
   if(document.activeElement!==netEl) netEl.value=S.target_net;
   /* Gross margin alone is not the signal: excise is charged on stakes, so a
@@ -1548,6 +1597,8 @@ async function loadPlayers(){
     return "<tr><td>"+u.id+"</td><td>"+(u.full_name||"—")+"</td>"+
       "<td>"+(u.id_number||"—")+' <button class="idvbtn sm'+(u.id_verified?" state":"")+'" data-id="'+u.id+'" data-v="'+(!u.id_verified)+'">'+(u.id_verified?"ID \u2713":"Mark verified")+"</button></td>"+
       '<td class="trunc" title="'+u.email+'">'+u.email+"</td><td>"+(u.phone?"0"+u.phone.slice(3):"—")+
+      (u.mpesa_phone&&u.mpesa_phone!==u.phone
+        ? '<div class="sub" style="color:var(--dim)">M-Pesa 0'+u.mpesa_phone.slice(3)+"</div>":"")+
       (u.phone_verified?' <span class="st ok">verified</span>':' <span class="st">unverified</span>')+"</td>"+
       /* both pots: winnings are money you owe just as much as credit is, and
          leaving this column out is what made credited wins look missing */
@@ -1635,6 +1686,20 @@ document.getElementById("demoSave").onclick=async function(){
               "A demo that pays much better than the real game can be treated as misleading "+
               "advertising. Make sure your licence allows this gap."))return;
   try{ await api("/settings",{demo_rtp:v}); out.textContent="Saved."; refresh(); loadAudit(); }
+  catch(e){ out.textContent=e.message; }
+};
+
+document.getElementById("sbSave").onclick=async function(){
+  var amt=Number(document.getElementById("sbAmt").value);
+  var min=Number(document.getElementById("sbMin").value);
+  var wag=Number(document.getElementById("sbWager").value);
+  var out=document.getElementById("sbOut");
+  if(!(amt>=0&&min>=0&&wag>=0)){ out.textContent="Check the figures."; return; }
+  if(wag===0&&amt>0&&!confirm("Give KSh "+amt+" with no staking requirement?\\n\\n"+
+     "A player can deposit, take the bonus straight back out and leave. "+
+     "Every shilling is a direct loss."))return;
+  try{ await api("/settings",{signup_bonus:amt,signup_bonus_min:min,signup_bonus_wager:wag});
+    out.textContent="Saved."; refresh(); }
   catch(e){ out.textContent=e.message; }
 };
 

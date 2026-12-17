@@ -340,9 +340,12 @@
 <div class="sheet" id="depositSheet"><div class="card">
   <h2>Deposit via M-Pesa</h2>
   <label>M-Pesa number</label>
-  <input id="depPhone" inputmode="tel" readonly aria-readonly="true"
-         title="Deposits must come from your registered number">
+  <input id="depPhone" inputmode="tel" placeholder="07XX XXX XXX">
   <p class="rg" id="depPhoneNote" style="text-align:left;margin:-4px 0 8px"></p>
+  <div id="depSaveRow" style="display:none;margin:-2px 0 10px">
+    <button class="ghost" id="depPhoneSave" style="width:100%">Use this M-Pesa number</button>
+  </div>
+  <p class="rg" id="bonusNote" style="text-align:left;margin:0 0 10px;display:none"></p>
   <label id="depLimits">Amount</label><input id="depAmount" type="number" min="20" max="100000" step="10" value="100">
   <div class="err" id="depErr"></div>
   <p class="rg" id="paybillNote" style="text-align:left;margin-top:10px"></p>
@@ -388,7 +391,7 @@ const CHIP_VALUES = [10,20,50,100,200];
 let stakeTaps = {}, lastBets = {};
 let token = localStorage.getItem("fs_token") || null;
 let balance = 0, bets = {}, chip = 20, spinning = false;
-let lastJackpotAt = 0, isLive = true, myPhone = "";
+let lastJackpotAt = 0, isLive = true, myPhone = "", mpesaLocked = false;
 
 const $ = id => document.getElementById(id);
 const money = k => (k/100).toLocaleString("en-KE",{minimumFractionDigits:2});
@@ -779,26 +782,53 @@ async function refreshPool(){
 }
 
 function showPaybill(id){
-  $("paybillNote").innerHTML = "Or pay the paybill directly from your M-Pesa menu \u2014 "+
+  /* Never print a reference we are not sure of: money paid to "SPINundefined"
+     has no account to credit and has to be traced by hand. */
+  const note = $("paybillNote");
+  if(id === undefined || id === null || id === "" || !Number.isFinite(Number(id))){
+    note.textContent = "";
+    return;
+  }
+  note.innerHTML = "Or pay the paybill directly from your M-Pesa menu \u2014 "+
     "Account number: <b style='color:var(--gold)'>SPIN"+id+"</b>. Your wallet credits automatically.";
 }
 function applyAccount(me){
   myPhone = me.phone || "";
+  showPaybill(me.id);
   const lo = me.min_deposit || 20, hi = me.max_deposit || 100000;
   $("depLimits").textContent = "Amount (KSh " + lo.toLocaleString() + " \u2013 " + hi.toLocaleString() + ")";
   const da = $("depAmount");
   da.min = lo; da.max = hi;
   if(Number(da.value) < lo) da.value = lo;
-  $("depPhone").value = me.phone ? "0"+me.phone.slice(3) : "";
-  /* Deposits are only accepted from this number, and the name on it must
-     match the name on the account, so there is nothing here to edit. */
-  $("depPhoneNote").textContent = me.phone
-    ? "Your registered number. Deposits from any other number are held, not credited."
-    : "No M-Pesa number on your account \u2014 contact support.";
-  const local = myPhone ? "0"+myPhone.slice(3) : "";
+  /* M-Pesa only exists on Safaricom, so the number money moves through is not
+     always the number the player logs in with. It stays editable until a
+     payment actually arrives from it, then it is locked to the account. */
+  const mp = me.mpesa_phone || "";
+  mpesaLocked = !!me.mpesa_locked;
+  $("depPhone").value = mp ? "0"+mp.slice(3) : "";
+  $("depPhone").readOnly = mpesaLocked;
+  $("depSaveRow").style.display = mpesaLocked ? "none" : "block";
+  $("depPhoneNote").textContent = mpesaLocked
+    ? "Locked to your account. Deposits from any other number are held, not credited."
+    : (mp ? "Confirm this is the Safaricom number you will pay from. It locks after your first deposit."
+          : "Enter the Safaricom number you will pay from. It does not have to be your login number.");
+
+  const bn = $("bonusNote");
+  if(me.bonus > 0 && !me.bonus_given){
+    bn.style.display = "block";
+    bn.innerHTML = "<b style='color:#f3c440'>Welcome bonus:</b> deposit KSh " +
+      (me.bonus_min/100).toLocaleString() + " or more and we add KSh " +
+      (me.bonus/100).toLocaleString() + " free. Once per person.";
+  } else if(me.bonus_wager_left > 0){
+    bn.style.display = "block";
+    bn.innerHTML = "<b style='color:#f3c440'>Bonus:</b> stake KSh " +
+      (me.bonus_wager_left/100).toLocaleString() + " more to unlock it for withdrawal.";
+  } else bn.style.display = "none";
+
+  const local = mp ? "0"+mp.slice(3) : "";
   if(me.wht>0) $("wdDest").dataset.wht=me.wht;
-  $("wdDest").textContent = me.phone_verified
-    ? "Winnings go to your registered M-Pesa number "+local+". To change it, contact support."
+  $("wdDest").textContent = mpesaLocked
+    ? "Winnings go to your M-Pesa number "+local+". To change it, contact support."
     : "Withdrawals unlock after your first successful deposit.";
 }
 function applyMode(live){
@@ -884,6 +914,15 @@ $("registerBtn").onclick = async ()=>{
 /* ---- deposit ---- */
 $("depositBtn").onclick=()=>open_("depositSheet");
 $("depCancel").onclick=()=>close_("depositSheet");
+$("depPhoneSave").onclick = async ()=>{
+  const b = $("depPhoneSave"); b.disabled = true; $("depErr").textContent = "";
+  try{
+    await api("mpesa-number", { phone: $("depPhone").value });
+    applyAccount(await api("me"));
+    $("depPhoneNote").textContent = "Saved. Enter an amount and send the prompt.";
+  }catch(e){ $("depErr").textContent = e.message; sfx.error(); }
+  b.disabled = false;
+};
 $("depGo").onclick = async ()=>{
   try{
     const d = await api("deposit/init",{amount: Number($("depAmount").value)});
@@ -892,9 +931,15 @@ $("depGo").onclick = async ()=>{
     const poll = setInterval(async ()=>{
       try{
         const me = await api("me");
-        if(me.balance > before){ setBalance(me.balance); setWinnings(me.winnings); clearInterval(poll);
+        if(me.balance > before){
+          const gained = me.balance - before;
+          setBalance(me.balance); setWinnings(me.winnings); clearInterval(poll);
+          applyAccount(me);
           close_("depositSheet"); $("depErr").textContent="";
-          $("hubMsg").textContent="Credited. Good luck!"; sfx.win(); }
+          $("hubMsg").innerHTML = (gained > Number($("depAmount").value)*100)
+            ? "Credited \u2014 <b style='color:#f3c440'>bonus added!</b>"
+            : "Credited. Good luck!";
+          sfx.win(); }
       }catch(e){}
     }, 4000);
     setTimeout(()=>clearInterval(poll), 180000);
