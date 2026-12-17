@@ -13,7 +13,7 @@
     "pg-mem": "^2.8.1"
   },
   "scripts": {
-    "test": "node check-game.js && node api/check-panel.js && node test-rtp.js && node test-demo.js && node test-names.js && node test-kyc.js && node test-bonus.js && node test-refunds.js",
+    "test": "node check-game.js && node check-panel.js && node test-rtp.js && node test-demo.js && node test-names.js && node test-kyc.js && node test-bonus.js && node test-refunds.js",
     "test:browser": "node test-airtel.js"
   }
 }

@@ -8,9 +8,12 @@
 const fs = require("fs");
 const path = require("path");
 
+/* Lives at the repo root on purpose: anything inside api/ is built by Vercel
+   as a public serverless function, and a test script has no business being
+   deployed as one. */
 const candidates = [
-  path.join(__dirname, "admin.js"),
   path.join(__dirname, "api", "admin.js"),
+  path.join(__dirname, "admin.js"),
 ];
 const file = candidates.find(fs.existsSync);
 if (!file) { console.error("admin.js not found next to this script"); process.exit(1); }
