@@ -3,3 +3,8 @@ data.db*
 .env
 .vercel
 package-lock.json
+
+promo/node_modules/
+promo/*.mp4
+promo/*.jpg
+promo/frames-*/

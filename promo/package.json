@@ -1,0 +1,12 @@
+{
+  "name": "safari-spin-promo",
+  "private": true,
+  "scripts": {
+    "render": "node render.js",
+    "shots": "node shots.js"
+  },
+  "dependencies": {
+    "@fontsource/barlow": "^5.0.0",
+    "@fontsource/russo-one": "^5.0.0"
+  }
+}
