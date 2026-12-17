@@ -330,6 +330,8 @@ module.exports = function mountAdmin(app, pool, sign, verify, payouts) {
         }
       }
     }
+    // this instance is holding a cached copy; drop it so the change is live here at once
+    if (payouts && payouts.invalidateSettings) payouts.invalidateSettings();
     const r = await pool.query("SELECT key,value FROM settings");
     const o = {}; r.rows.forEach(x => o[x.key] = BOOL_KEYS.includes(x.key) ? x.value === "true" : Number(x.value));
     res.json(o);

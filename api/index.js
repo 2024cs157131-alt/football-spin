@@ -32,18 +32,22 @@ const DARAJA = MPESA_ENV === "production"
  * in a future pg release, which is not what we want for player data. */
 const pool = new Pool({
   connectionString: DATABASE_URL,
-  max: 3,
+  /* One instance serves very little in parallel, so a larger pool only means
+     more connections to open against the database and more for it to hold
+     open. Use the POOLED Neon connection string (its host contains "-pooler")
+     or every cold start pays for a fresh Postgres backend. */
+  max: 2,
   connectionTimeoutMillis: 8000,
   idleTimeoutMillis: 10000,
   ssl: { rejectUnauthorized: true },
 });
 pool.on("error", (e) => console.error("pg pool error:", e.message));
 
-let ready = null;
-async function init() {
-  if (ready) return ready;
-  ready = (async () => {
-    const statements = [
+/* Every one of these is a separate round trip to the database. Running the
+ * whole list on each cold start cost well over a second before the first
+ * request was even looked at, and the cost grew with every feature added.
+ * They now run only when the schema actually changes - see init(). */
+const statements = [
       `CREATE TABLE IF NOT EXISTS users(
         id SERIAL PRIMARY KEY, email TEXT UNIQUE, salt TEXT, hash TEXT,
         balance BIGINT DEFAULT 0, created BIGINT)`,
@@ -101,8 +105,28 @@ async function init() {
       /* existing accounts: their login number is also their M-Pesa number
          wherever that number is on Safaricom */
       `UPDATE users SET mpesa_phone=phone WHERE mpesa_phone IS NULL AND phone IS NOT NULL`,
-    ];
+];
+
+/* A fingerprint of the schema itself. Deriving it from the statements means
+ * it is impossible to add a migration and forget to bump a version number. */
+const SCHEMA_FINGERPRINT = crypto.createHash("sha256")
+  .update(statements.join(";")).digest("hex").slice(0, 32);
+
+let ready = null;
+async function init() {
+  if (ready) return ready;
+  ready = (async () => {
+    /* Two round trips on an unchanged schema instead of 57. The marker
+       table is tiny and the CREATE is a no-op once it exists. */
+    await pool.query(
+      "CREATE TABLE IF NOT EXISTS schema_meta(id INT PRIMARY KEY, fingerprint TEXT)");
+    const cur = await pool.query("SELECT fingerprint FROM schema_meta WHERE id=1");
+    if (cur.rows[0] && cur.rows[0].fingerprint === SCHEMA_FINGERPRINT) return;
+
     for (const sql of statements) await pool.query(sql);
+    await pool.query(
+      `INSERT INTO schema_meta(id,fingerprint) VALUES(1,$1)
+       ON CONFLICT (id) DO UPDATE SET fingerprint=$1`, [SCHEMA_FINGERPRINT]);
   })().catch((e) => { ready = null; throw e; });
   return ready;
 }
@@ -225,12 +249,26 @@ const msisdn = raw => {
 
 const BOOL_KEYS = ["live_mode", "withdrawals_enabled", "wht_enabled"];
 const DEFAULT_RTP = 32;
-async function getSettings() {
+/* Settings are read on nearly every request and change rarely, so a warm
+ * instance holds them for a few seconds. The window is deliberately short:
+ * pausing withdrawals or switching to demo mode has to take effect quickly,
+ * and other serverless instances have their own copies anyway, so a long
+ * cache would only make the switches feel unreliable. */
+let settingsCache = null, settingsAt = 0;
+const SETTINGS_TTL_MS = 5000;
+
+async function getSettings(fresh) {
+  const now = Date.now();
+  if (!fresh && settingsCache && now - settingsAt < SETTINGS_TTL_MS) return settingsCache;
   const r = await pool.query("SELECT key,value FROM settings");
   const o = {};
   r.rows.forEach(x => { o[x.key] = BOOL_KEYS.includes(x.key) ? x.value === "true" : Number(x.value); });
+  settingsCache = o; settingsAt = now;
   return o;
 }
+/* The console writes settings through its own module; this lets a write drop
+ * the copy held by the instance that served it. */
+function invalidateSettings() { settingsCache = null; }
 
 /* ---------- withholding tax ----------
  * Kenyan WHT on winnings is deducted from the player's win at payout and
@@ -1212,7 +1250,8 @@ app.get("/api/jackpot", async (_req, res) => {
 });
 
 require("./admin.js")(app, pool, sign, verify,
-  { sendTransfer: sendTransfer, refundWithdrawal: refundWithdrawal });
+  { sendTransfer: sendTransfer, refundWithdrawal: refundWithdrawal,
+    invalidateSettings: invalidateSettings });
 
 /* Where each payout stands, for the player's own screen. */
 app.get("/api/withdrawals", auth, async (req, res) => {
